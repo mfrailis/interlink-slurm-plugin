@@ -736,8 +736,7 @@ func prepareMountsSimpleVolume(
 		if os.Getenv("SHARED_FS") != "true" {
 			filePathSplitted := strings.Split(volumesHostToContainerPath, ":")
 			hostFilePath := filePathSplitted[0]
-			hostFilePathSplitted := strings.Split(hostFilePath, "/")
-			hostParentDir := filepath.Join(hostFilePathSplitted[:len(hostFilePathSplitted)-1]...)
+			hostParentDir := filepath.Dir(hostFilePath)
 
 			// Creates parent dir of the file, then create empty file.
 			prefix += "\nmkdir -p \"" + hostParentDir + "\" && touch " + hostFilePath
@@ -969,7 +968,6 @@ func produceSLURMScript(
 	podUID := string(pod.UID)
 
 	log.G(Ctx).Info("-- Creating file for the Slurm script")
-	prefix = ""
 	err := os.MkdirAll(path, os.ModePerm)
 	if err != nil {
 		log.G(Ctx).Error(err)
@@ -1204,12 +1202,19 @@ func produceSLURMScript(
 		}
 	}
 
+	sbatchCommand := f.Name()
+	if prefix != "" {
+		sbatchCommand = prefix + "\n" + f.Name()
+	}
+	log.G(Ctx).Infof("SLURM script prefix length: %d", len(prefix))
+	log.G(Ctx).Infof("SLURM script prefix has projected-volume heredoc: %t", strings.Contains(prefix, "base64 -d <<'"))
+
 	sbatch_macros := "#!" + config.BashPath +
 		"\n#SBATCH --job-name=" + podUID +
 		"\n#SBATCH --output=" + path + "/job.out" +
 		sbatchFlagsAsString +
 		"\n" +
-		prefix + " " + f.Name() +
+		sbatchCommand +
 		"\n"
 
 	log.G(Ctx).Debug("--- Writing SLURM sbatch file")
@@ -1484,10 +1489,26 @@ highestExitCode=0
 // Returns the output of the sbatch command and the first encoundered error.
 func SLURMBatchSubmit(Ctx context.Context, config SlurmConfig, path string) (string, error) {
 	log.G(Ctx).Info("- Submitting Slurm job")
+	if sbp := os.Getenv("SBATCH_PARTITION"); sbp != "" {
+		log.G(Ctx).Warningf("SBATCH_PARTITION=%q is set in plugin environment and can override script partition; unsetting for submission", sbp)
+	}
+	if sba := os.Getenv("SBATCH_ACCOUNT"); sba != "" {
+		log.G(Ctx).Warningf("SBATCH_ACCOUNT=%q is set in plugin environment and can affect scheduling; unsetting for submission", sba)
+	}
+	if sbq := os.Getenv("SBATCH_QOS"); sbq != "" {
+		log.G(Ctx).Warningf("SBATCH_QOS=%q is set in plugin environment and can affect scheduling; unsetting for submission", sbq)
+	}
+
 	shell := exec2.ExecTask{
-		Command: "sh",
-		Args:    []string{"-c", "\"" + config.Sbatchpath + " " + path + "\""},
-		Shell:   true,
+		Command: "env",
+		Args: []string{
+			"-u", "SBATCH_PARTITION",
+			"-u", "SBATCH_ACCOUNT",
+			"-u", "SBATCH_QOS",
+			config.Sbatchpath,
+			path,
+		},
+		Shell: false,
 	}
 
 	execReturn, err := shell.Execute()

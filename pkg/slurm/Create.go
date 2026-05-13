@@ -68,6 +68,7 @@ func (h *SidecarHandler) SubmitHandler(w http.ResponseWriter, r *http.Request) {
 
 	var runtime_command_pod []ContainerCommand
 	var resourceLimits ResourceLimits
+	prefix = ""
 
 	isDefaultCPU := true
 	isDefaultRam := true

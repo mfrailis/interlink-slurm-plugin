@@ -410,6 +410,13 @@ func TestPrepareMountsSimpleVolumeProjectedHeredoc(t *testing.T) {
 		t.Errorf("prefix must not use echo to write file content: prefix = %q", prefix)
 	}
 
+	// Parent directory creation must use absolute paths, otherwise files are
+	// created under the job working directory as relative subfolders.
+	expectedParentDir := filepath.Join(workingDir, "projectedVolumeMaps", volumeMount.Name)
+	if !strings.Contains(prefix, "mkdir -p \""+expectedParentDir+"\"") {
+		t.Errorf("prefix does not create absolute parent directory %q: prefix = %q", expectedParentDir, prefix)
+	}
+
 	// Extract the base64 content from between "base64 -d <<'MARKER'\n" and "\nMARKER".
 	// This is more robust than scanning for lines that look like base64.
 	const heredocCmdPrefix = "base64 -d <<'"
@@ -533,5 +540,91 @@ func TestPrepareMountsSimpleVolumeProjectedSharedFS(t *testing.T) {
 	containerMountPath := filepath.Join(volumeMount.MountPath, "ca.crt")
 	if !strings.Contains(mounts, containerMountPath) {
 		t.Errorf("mountedDataSB does not contain expected container path %q: got %q", containerMountPath, mounts)
+	}
+}
+
+func TestProduceSLURMScriptKeepsProjectedVolumePrefix(t *testing.T) {
+	ctx := context.Background()
+	workingDir := t.TempDir()
+
+	t.Setenv("SHARED_FS", "false")
+
+	defaultMode := int32(0644)
+	projectedVolume := v1.Volume{
+		Name: "kube-api-access",
+		VolumeSource: v1.VolumeSource{
+			Projected: &v1.ProjectedVolumeSource{
+				DefaultMode: &defaultMode,
+				Sources:     []v1.VolumeProjection{},
+			},
+		},
+	}
+
+	volumeMount := v1.VolumeMount{
+		Name:      "kube-api-access",
+		MountPath: "/var/run/secrets/kubernetes.io/serviceaccount",
+	}
+
+	container := &v1.Container{
+		Name:         "main",
+		VolumeMounts: []v1.VolumeMount{volumeMount},
+	}
+
+	configMap := v1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: "kube-api-access"},
+		Data: map[string]string{
+			"token":     "token-data",
+			"namespace": "default",
+		},
+	}
+
+	config := SlurmConfig{
+		ExportPodData: true,
+		BashPath:      "/bin/bash",
+	}
+
+	prefix = ""
+	var mountedDataSB strings.Builder
+	err := prepareMountsSimpleVolume(ctx, config, container, workingDir, configMap, volumeMount, projectedVolume, &mountedDataSB)
+	if err != nil {
+		t.Fatalf("prepareMountsSimpleVolume() unexpected error: %v", err)
+	}
+	if !strings.Contains(prefix, "base64 -d <<'") {
+		t.Fatalf("expected projected volume heredoc in prefix, got %q", prefix)
+	}
+
+	pod := v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test-pod",
+			Namespace: "default",
+			UID:       "test-uid",
+		},
+	}
+
+	_, err = produceSLURMScript(ctx, config, pod, workingDir, pod.ObjectMeta, nil, ResourceLimits{}, true, true, nil)
+	if err != nil {
+		t.Fatalf("produceSLURMScript() unexpected error: %v", err)
+	}
+
+	jobSlurm, err := os.ReadFile(filepath.Join(workingDir, "job.slurm"))
+	if err != nil {
+		t.Fatalf("failed to read generated job.slurm: %v", err)
+	}
+	jobSlurmText := string(jobSlurm)
+
+	if !strings.Contains(jobSlurmText, "base64 -d <<'") {
+		t.Fatalf("job.slurm does not contain projected volume heredoc: %q", jobSlurmText)
+	}
+
+	jobShPath := filepath.Join(workingDir, "job.sh")
+	if !strings.Contains(jobSlurmText, "\n"+jobShPath+"\n") {
+		t.Fatalf("job.sh path must be on its own line after prefix, got %q", jobSlurmText)
+	}
+
+	if strings.Contains(jobSlurmText, "VKDATA_ "+jobShPath) {
+		t.Fatalf("heredoc terminator must not share a line with job.sh path: %q", jobSlurmText)
+	}
+	if strings.Contains(jobSlurmText, "\n"+jobShPath+" ") {
+		t.Fatalf("job.sh path must not be concatenated with previous shell syntax: %q", jobSlurmText)
 	}
 }
